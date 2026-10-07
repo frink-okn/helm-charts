@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "frink-throttle.fullname" . }}
+  labels:
+    {{- include "frink-throttle.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "frink-throttle.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "frink-throttle.selectorLabels" . | nindent 8 }}
+      annotations:
+        # nginx only reads its config at start: roll the pods when it changes.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      # The LB keeps sending to a terminating pod for a few seconds after it is
+      # marked for deletion: preStop keeps nginx serving through that window,
+      # then the image's STOPSIGNAL (SIGQUIT) lets in-flight requests finish.
+      terminationGracePeriodSeconds: 60
+      # Every SPARQL request passes through here: keep the replicas on different
+      # nodes when the scheduler can, so one node going away is not an outage.
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            {{- include "frink-throttle.selectorLabels" . | nindent 12 }}
+      containers:
+      - name: nginx
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        args: ["nginx", "-g", "daemon off;"]
+        lifecycle:
+          preStop:
+            exec: {command: ["sleep", "15"]}
+        ports:
+        - name: http
+          containerPort: 8080
+        readinessProbe:
+          httpGet: {path: /healthz, port: http}
+          periodSeconds: 5
+        livenessProbe:
+          httpGet: {path: /healthz, port: http}
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: {{ .Values.resources.requests.cpu }}
+            memory: {{ .Values.resources.requests.memory }}
+            # Covers the temp emptyDir. Autopilot defaults to 1Gi and evicts
+            # the pod when usage goes over.
+            ephemeral-storage: {{ add .Values.tempSizeGi 1 }}Gi
+          limits:
+            memory: {{ .Values.resources.limits.memory }}
+            ephemeral-storage: {{ add .Values.tempSizeGi 1 }}Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: conf, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf, readOnly: true}
+        - {name: tmp, mountPath: /tmp}
+      volumes:
+      - name: conf
+        configMap:
+          name: {{ include "frink-throttle.fullname" . }}
+      - name: tmp
+        emptyDir:
+          sizeLimit: {{ .Values.tempSizeGi }}Gi

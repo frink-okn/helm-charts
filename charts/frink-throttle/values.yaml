@@ -1,0 +1,85 @@
+# Deploy into the SAME namespace as the KACE-rendered HTTPRoutes and QLever
+# Services (`frink` on GKE): the routes reference this Service without a
+# namespace, and nginx reaches the federation Service in it.
+#
+# The Service name is what KACE's THROTTLE_SERVICE points at -- keep in sync.
+fullnameOverride: frink-throttle
+
+replicas: 2
+
+image:
+  repository: nginxinc/nginx-unprivileged
+  tag: 1.30.5-alpine   # stable branch; pinned so a restart never changes behaviour
+  pullPolicy: IfNotPresent
+
+service:
+  port: 8080
+
+# Fixed, not nginx's "auto", which counts the NODE's CPUs rather than the pod's.
+workerProcesses: 2
+
+resources:
+  requests: {cpu: 250m, memory: 256Mi}
+  limits: {memory: 512Mi}
+
+# Per-client limits, keyed on client IP. A client that sends
+# `Accept-Encoding: gzip` is on the "gzip" tier, which gets every limit
+# multiplied by gzipMultiplier -- gzip responses are cheap to serve and cheap to
+# egress. Starting values; tune from the nginx access log.
+limits:
+  reqPerMin: 30        # sustained requests per minute (stops page-by-page crawls)
+  reqBurst: 10         # extra requests allowed in a spike before 429
+  rateBytes: 524288    # bytes/s PER REQUEST (stops one streaming query)
+  maxConn: 2           # concurrent requests (stops splitting a download to dodge rateBytes)
+  gzipMultiplier: 10
+  # Concurrent requests per nginx pod, all clients together (exempt ones too).
+  # This is what bounds the temp disk: podMaxConn x proxyTempFileMaxMB must
+  # stay 1Gi under tempSizeGi (the chart refuses to render otherwise).
+  podMaxConn: 30
+
+# Sources that skip every limit. Today: the cluster's Cloud NAT address. Both
+# MCP servers (/okn-mcp, /okn-mcp-dev) call the PUBLIC URL from inside the
+# cluster, so without this all of their users share one plain-tier bucket.
+# Note this exempts EVERY in-cluster caller of the public URL (other apps, and
+# the federation server's own SERVICE fetches), not just MCP. Set per
+# environment in gcp-values.yaml.
+exemptCidrs: []
+
+# Where requests go. kedaInterceptor is the shared HTTP add-on proxy that holds a
+# request while a scaled-to-zero KG starts; federation is the always-on server.
+upstream:
+  federationPrefix: federation
+  federationService: frink-federation-qlever-server   # in this release's namespace
+  federationPort: 7001
+  kedaInterceptor: keda-add-ons-http-interceptor-proxy.keda.svc.cluster.local:8080
+
+# kube-dns, for nginx's per-request upstream lookups.
+resolver: kube-dns.kube-system.svc.cluster.local
+
+# Disk for nginx to drain QLever into while a rate-limited client trickles, so a
+# slow client never holds a QLever thread for the length of its download.
+# Responses bigger than proxyTempFileMaxMB fall back to streaming at the
+# client's pace. On Autopilot the pod requests tempSizeGi+1 of ephemeral
+# storage (Autopilot's default is 1Gi, and going over gets the pod evicted).
+tempSizeGi: 9
+proxyTempFileMaxMB: 256
+
+gateway:
+  # Name of the Cloud Armor security policy (gcp/armor/create-armor-policy.sh).
+  # Empty = no Armor attachment. The policy must exist first: a GCPBackendPolicy
+  # naming a missing policy fails to reconcile.
+  armorPolicy: ""
+  timeoutSec: 3600
+  drainingTimeoutSec: 60
+  logSampleRate: 1000000   # 1e6 = 100% of requests, as in KACE's federation policy
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+# Test route (templates/canary-route.yaml). Off except while testing a rollout.
+canary:
+  enabled: false
+  host: apps.okn.us
+  pathPrefix: /throttle-canary
+  gateway: {name: ingress-gateway, namespace: ingress}

@@ -1,0 +1,16 @@
+# GKE (frink-cluster-0, namespace frink) overrides.
+
+gateway:
+  # Created by gcp/armor/create-armor-policy.sh -- run that BEFORE installing
+  # this chart: a GCPBackendPolicy naming a missing policy fails to reconcile.
+  # Kept here rather than in --set so no later upgrade can silently detach it.
+  armorPolicy: frink-sparql-armor
+
+# Cloud NAT frink-nat's address: where both MCP servers (and every other
+# in-cluster caller of https://apps.okn.us) appear to come from. frink-nat is
+# AUTO_ONLY, so GCP may replace this address or add more -- then MCP is quietly
+# throttled again. Re-check before each rollout:
+#   gcloud compute routers get-nat-ip-info frink-router --region=us-east4
+# Keep in sync with EXEMPT_IPS in gcp/armor/create-armor-policy.sh.
+exemptCidrs:
+  - 34.150.191.235/32

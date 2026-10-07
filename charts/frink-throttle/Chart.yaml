@@ -1,0 +1,6 @@
+apiVersion: v2
+name: frink-throttle
+description: nginx throttle proxy in front of KACE-deployed QLever servers (per-client request, bandwidth and connection limits) plus the Cloud Armor attachment
+type: application
+version: 0.1.0
+appVersion: "1.27"
