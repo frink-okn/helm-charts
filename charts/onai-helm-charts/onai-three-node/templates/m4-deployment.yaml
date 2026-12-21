@@ -90,7 +90,8 @@ spec:
             - name: M2_HOST
               value: {{ .Values.m4.env.M2_HOST | default (include "onai-three-node.m2.internalHost" .) | quote }}
             - name: M2_PORT
-              value: {{ .Values.m4.env.M2_PORT | quote }}
+              # KEDA on: interceptor port, pairs with the -wake host above.
+              value: {{ ternary (toString .Values.m2.keda.interceptorPort) .Values.m4.env.M2_PORT .Values.m2.keda.enabled | quote }}
             - name: NODE_ROLE
               value: {{ .Values.m4.env.NODE_ROLE | quote }}
             {{- range .Values.m4.extraEnv }}

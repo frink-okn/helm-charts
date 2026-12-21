@@ -88,7 +88,7 @@ spec:
             {{- if .Values.m3.service.externalEnabled }}
             - name: external
               containerPort: {{ .Values.m3.service.externalPort }}
-              protocol: TCP
+              protocol: {{ .Values.m3.service.externalProtocol }}
             {{- end }}
           env:
             - name: INTERNAL_PORT
@@ -102,7 +102,8 @@ spec:
             - name: M2_HOST
               value: {{ .Values.m3.env.M2_HOST | default (include "onai-three-node.m2.internalHost" .) | quote }}
             - name: M2_PORT
-              value: {{ .Values.m3.env.M2_PORT | quote }}
+              # KEDA on: interceptor port, pairs with the -wake host above.
+              value: {{ ternary (toString .Values.m2.keda.interceptorPort) .Values.m3.env.M2_PORT .Values.m2.keda.enabled | quote }}
             - name: NODE_ROLE
               value: {{ .Values.m3.env.NODE_ROLE | quote }}
             {{- range .Values.m3.extraEnv }}

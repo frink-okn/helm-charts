@@ -6,7 +6,12 @@ metadata:
   labels:
     {{- include "onai-three-node.m2.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.m2.keda.enabled }}
+  {{- /* When KEDA owns this Deployment, rendering replicas would fight it: a
+         helm upgrade during the cold window would set m2 back to 1 and rent a
+         g2-standard-8 until the next reconcile. */}}
   replicas: {{ .Values.m2.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "onai-three-node.m2.selectorLabels" . | nindent 6 }}
@@ -36,7 +41,11 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          image: "{{ .Values.m2.image.repository }}:{{ .Values.m2.image.tag }}"
+          {{- /* Prefer a digest. `latest-cu129` moved is a silent vLLM upgrade,
+                 and with cron scaling this pod now restarts every weekday
+                 morning instead of never -- so a moving tag gets noticed as a
+                 morning outage. */}}
+          image: "{{ .Values.m2.image.repository }}{{ if .Values.m2.image.digest }}@{{ .Values.m2.image.digest }}{{ else }}:{{ .Values.m2.image.tag }}{{ end }}"
           imagePullPolicy: {{ .Values.m2.image.pullPolicy }}
           {{- with .Values.m2.command }}
           command:
@@ -100,21 +109,34 @@ spec:
             {{- if .Values.m2.modelCache.enabled }}
             - name: m2-model-cache
               mountPath: {{ .Values.m2.modelCache.mountPath }}
+            {{- if .Values.m2.compileCache.enabled }}
+            {{- /* torch.compile writes to /root/.cache/vllm, which was not
+                   mounted -- so the 45s compile measured in the 04-30 startup
+                   log repeated on every restart for nothing. Reuses the
+                   model-cache PVC under a subPath: no second disk, no change to
+                   spider's PVC quota. */}}
+            - name: m2-model-cache
+              mountPath: {{ .Values.m2.compileCache.mountPath }}
+              subPath: {{ .Values.m2.compileCache.subPath }}
             {{- end }}
-{{/*          livenessProbe:*/}}
-{{/*            httpGet:*/}}
-{{/*              path: /health*/}}
-{{/*              port: vllm*/}}
-{{/*            initialDelaySeconds: 120*/}}
-{{/*            periodSeconds: 30*/}}
-{{/*            timeoutSeconds: 5*/}}
-{{/*          readinessProbe:*/}}
-{{/*            httpGet:*/}}
-{{/*              path: /health*/}}
-{{/*              port: vllm*/}}
-{{/*            initialDelaySeconds: 60*/}}
-{{/*            periodSeconds: 10*/}}
-{{/*            timeoutSeconds: 5*/}}
+            {{- end }}
+          {{- if .Values.m2.readinessProbe.enabled }}
+          {{- /* Readiness only, deliberately no liveness. Measured startup is
+                 ~3 min after the container starts (weights 91s, torch.compile
+                 45s, init engine 54s) and ~9 min from scheduling when the ~10 GB
+                 image has to be pulled onto a fresh GPU node. A liveness probe
+                 with any sane threshold would kill the pod mid-load and loop
+                 forever. Readiness is what keeps m2 out of the Service's
+                 Endpoints until vLLM can actually answer. */}}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: vllm
+            initialDelaySeconds: {{ .Values.m2.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.m2.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.m2.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.m2.readinessProbe.failureThreshold }}
+          {{- end }}
       volumes:
         {{- if .Values.m2.persistence.enabled }}
         - name: m2-data

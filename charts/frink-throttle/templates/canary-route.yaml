@@ -1,0 +1,32 @@
+{{- if .Values.canary.enabled }}
+# Temporary route for testing the proxy through the real load balancer (real
+# X-Forwarded-For, Armor attached) before any production route points at it:
+#   https://<host><pathPrefix>/<kg>/sparql?query=...  reaches nginx as /<kg>/sparql
+# Disable once the production routes are repointed.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "frink-throttle.fullname" . }}-canary
+  labels:
+    {{- include "frink-throttle.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+  - name: {{ .Values.canary.gateway.name }}
+    namespace: {{ .Values.canary.gateway.namespace }}
+  hostnames:
+  - {{ .Values.canary.host | quote }}
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: {{ .Values.canary.pathPrefix | quote }}
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /
+    backendRefs:
+    - name: {{ include "frink-throttle.fullname" . }}
+      port: {{ .Values.service.port }}
+{{- end }}

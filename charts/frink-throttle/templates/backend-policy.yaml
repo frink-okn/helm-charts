@@ -1,0 +1,28 @@
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: {{ include "frink-throttle.fullname" . }}
+  labels:
+    {{- include "frink-throttle.labels" . | nindent 4 }}
+spec:
+  default:
+    # Must cover the slowest SPARQL query + a throttled download: nginx waits
+    # up to proxy_read_timeout (3600s) on the backend, so the LB must not give up first.
+    timeoutSec: {{ .Values.gateway.timeoutSec }}
+    connectionDraining:
+      drainingTimeoutSec: {{ .Values.gateway.drainingTimeoutSec }}
+    # Same client => same nginx pod, so the per-pod limit zones behave like one
+    # shared limit instead of replicas x limit.
+    sessionAffinity:
+      type: CLIENT_IP
+    # A policy with no logging block turns LB request logging OFF for the backend.
+    logging:
+      enabled: true
+      sampleRate: {{ .Values.gateway.logSampleRate | int64 }}
+    {{- if .Values.gateway.armorPolicy }}
+    securityPolicy: {{ .Values.gateway.armorPolicy | quote }}
+    {{- end }}
+  targetRef:
+    group: ""
+    kind: Service
+    name: {{ include "frink-throttle.fullname" . }}

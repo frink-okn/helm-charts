@@ -1,0 +1,145 @@
+{{- $l := .Values.limits }}
+{{- $m := int $l.gzipMultiplier }}
+{{- if gt (mul $l.podMaxConn .Values.proxyTempFileMaxMB) (sub (mul .Values.tempSizeGi 1024) 1024) }}
+{{- fail "limits.podMaxConn x proxyTempFileMaxMB must stay 1Gi under tempSizeGi: otherwise a burst of large responses fills the emptyDir and the pod is evicted, dropping every request on it" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "frink-throttle.fullname" . }}
+  labels:
+    {{- include "frink-throttle.labels" . | nindent 4 }}
+data:
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    worker_processes {{ .Values.workerProcesses }};
+    # Also bounds the header buffers below: 1024 x 64k per worker at worst.
+    events { worker_connections 1024; }
+
+    http {
+      # Read-only root filesystem: everything nginx writes goes to the /tmp emptyDir.
+      client_body_temp_path /tmp/client_body;
+      proxy_temp_path       /tmp/proxy;
+      fastcgi_temp_path     /tmp/fastcgi;
+      uwsgi_temp_path       /tmp/uwsgi;
+      scgi_temp_path        /tmp/scgi;
+
+      # --- who is the client ---
+      # The GCP load balancer appends "<client-ip>,<lb-ip>" to X-Forwarded-For,
+      # after anything the client sent itself. So the client is the SECOND-TO-LAST
+      # entry: not the last (the LB's own address -- keying on it puts every
+      # client in one bucket) and not the first (client-supplied, spoofable).
+      # No such pair = the request did not come through the LB (an in-cluster
+      # caller): use the TCP peer.
+      map $http_x_forwarded_for $client_ip {
+        "~(?<xff_client>[^,\s]+)\s*,\s*[^,\s]+\s*$" $xff_client;
+        default $remote_addr;
+      }
+
+      # Sources that skip every per-client limit (values: exemptCidrs).
+      geo $client_ip $exempt {
+        default 0;
+        {{- range .Values.exemptCidrs }}
+        {{ . }} 1;
+        {{- end }}
+      }
+
+      # --- tiers: a client advertising gzip gets every limit x{{ $m }} ---
+      map $http_accept_encoding $gz { default 0; ~*gzip 1; }
+      # Each request is counted in exactly one zone (an empty key is not
+      # counted); an exempt client in none, and with no rate cap.
+      map "$exempt$gz" $key_plain { "00" $client_ip; default ""; }
+      map "$exempt$gz" $key_gzip  { "01" $client_ip; default ""; }
+      map "$exempt$gz" $rate      { "00" {{ $l.rateBytes }}; "01" {{ mul $l.rateBytes $m }}; default 0; }
+      # Constant key: counts every request on this pod, exempt or not.
+      map $host $pod_key { default pod; }
+
+      limit_req_zone  $key_plain zone=req_plain:20m rate={{ $l.reqPerMin }}r/m;
+      limit_req_zone  $key_gzip  zone=req_gzip:20m  rate={{ mul $l.reqPerMin $m }}r/m;
+      limit_conn_zone $key_plain zone=conn_plain:20m;
+      limit_conn_zone $key_gzip  zone=conn_gzip:20m;
+      limit_conn_zone $pod_key   zone=pod_total:1m;
+      limit_req_status  429;
+      limit_conn_status 429;
+
+      log_format main '$client_ip exempt=$exempt gz=$gz "$request" $status $body_bytes_sent '
+                      'req=$limit_req_status conn=$limit_conn_status rt=$request_time '
+                      'kg=$kg xff="$http_x_forwarded_for"';
+      access_log /dev/stdout main;
+      error_log  /dev/stderr warn;
+
+      client_max_body_size 20m;
+      default_type text/plain;
+
+      # SPARQL over GET carries the whole query in the URL. nginx's default (8k)
+      # answered 414 to 8-22KB queries a real client had been running through
+      # the LB without trouble; 64k keeps nginx from being the narrowest point.
+      large_client_header_buffers 4 64k;
+
+      # Longer than the load balancer's backend keepalive (600s). If nginx closed
+      # an idle connection first, the LB could send a request down it: a 502.
+      keepalive_timeout 620s;
+
+      # Buffer responses to disk so nginx takes the whole answer from QLever at
+      # full speed and trickles it to the rate-limited client itself, instead of
+      # a slow client holding a QLever thread for its entire download. The disk
+      # this can use is bounded by limits.podMaxConn (see values.yaml).
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_buffering on;
+      proxy_max_temp_file_size {{ .Values.proxyTempFileMaxMB }}m;
+      # The connect is to the interceptor or the federation Service, which accept
+      # at once. A cold KG's start-up wait (the interceptor holds the request up
+      # to 300s) happens AFTER the connect, so proxy_read_timeout is what covers
+      # it; 3600s also matches the GCPBackendPolicy timeoutSec.
+      proxy_connect_timeout 10s;
+      proxy_read_timeout    3600s;
+      proxy_send_timeout    3600s;
+      # Never replay a request the interceptor is holding for scale-from-zero.
+      proxy_next_upstream off;
+
+      # Upstreams are resolved per request (variable proxy_pass), not at startup:
+      # a missing federation Service must not crash-loop the whole proxy. nginx's
+      # resolver ignores search domains, so names below are fully qualified.
+      resolver {{ .Values.resolver }} valid=30s ipv6=off;
+
+      server {
+        listen 8080;
+
+        # nginx's own 429s say who sent them and when to come back (mcp-okn
+        # honours Retry-After). QLever's 429 -- its query-timeout status -- passes
+        # through untouched: proxy_intercept_errors is off, so error_page never
+        # sees upstream responses. CORS header so a browser client can read it.
+        error_page 429 @limited;
+        location @limited {
+          add_header Retry-After 30 always;
+          add_header Access-Control-Allow-Origin * always;
+          return 429 "rate limited by frink-throttle; retry after 30s\n";
+        }
+
+        # LB health checks: deliberately outside the limits, or the checkers'
+        # own requests would get 429 and mark the backend unhealthy.
+        location = /healthz { access_log off; return 200 "ok\n"; }
+
+        # Federated server: always on, direct.
+        location ~ ^/{{ .Values.upstream.federationPrefix }}(/|$) {
+          {{- include "frink-throttle.limits" . | nindent 10 }}
+          set $kg federation;
+          set $upstream {{ .Values.upstream.federationService }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.upstream.federationPort }};
+          rewrite ^/{{ .Values.upstream.federationPrefix }}/?(.*)$ /$1 break;
+          proxy_pass http://$upstream;
+        }
+
+        # Per-KG servers: /<kg>/... -> KEDA interceptor with Host <kg>.qlever.frink.internal
+        # (the key its HTTPScaledObject matches on; mirrors KACE's qlever/httproute.j2).
+        location ~ ^/(?<kg>[^/]+)(/|$) {
+          {{- include "frink-throttle.limits" . | nindent 10 }}
+          set $upstream {{ .Values.upstream.kedaInterceptor }};
+          rewrite ^/[^/]+/?(.*)$ /$1 break;
+          proxy_set_header Host $kg.qlever.frink.internal;
+          proxy_pass http://$upstream;
+        }
+
+        location / { return 404; }
+      }
+    }
