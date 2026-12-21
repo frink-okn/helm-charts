@@ -86,7 +86,53 @@ m2:
   image:
     repository: vllm/vllm-openai
     tag: "latest-cu129"
-    pullPolicy: Always
+    # Apr 27 `latest-cu129` build (vLLM 0.20.0 era). Wins over `tag` when set.
+    # Pinned because scale-from-zero starts a fresh pod on every wake, so a moved
+    # `latest-cu129` would arrive as an outage -- as it did: the Oct build
+    # (sha256:bc0445...) crash-loops on a torchcodec .so that fails to load.
+    digest: "sha256:51fdfe717fa0505c177dddc46bd38c22fc1f2156ba14d1b1cd63f78eaa60fd32"
+    # It still pulls ~10 GB on a fresh GPU node either way -- Autopilot
+    # deprovisions the node when m2 scales to zero -- but there is no reason to
+    # re-pull when the node is reused.
+    pullPolicy: IfNotPresent
+
+  # KEDA HTTP scale-to-zero. m2 selects hardware, so GKE bills the whole
+  # g2-standard-8 under it -- $23.18/day, not the $6.94 its 4 vCPU / 16 GiB would
+  # suggest -- and measured traffic is near zero. Runs only after a request.
+  #
+  # Callers (M3, M4) are pointed at the HTTP add-on interceptor the QLever fleet
+  # uses (via the <m2>-wake ExternalName Service); it holds the request while m2
+  # starts. Cold start is ~9 min (6 min image pull on a fresh GPU node + 3 min
+  # load), so the first request after idle waits that long.
+  keda:
+    enabled: true
+    # Idle seconds after the last request before m2 goes back to 0 (QLever: 900).
+    scaledownPeriod: 900
+    # How long the interceptor holds a request while m2 cold-starts.
+    conditionWait: 15m
+    # Time to first response byte once m2 is up; covers long non-streamed generations.
+    responseHeader: 10m
+    # KEDA HTTP add-on interceptor proxy (shared with the QLever fleet).
+    interceptorHost: keda-add-ons-http-interceptor-proxy.keda.svc.cluster.local
+    interceptorPort: 8080
+
+  # Readiness only -- a liveness probe would kill the pod during its ~3 min load
+  # and loop forever. 60 x 10s = 10 minutes of grace.
+  readinessProbe:
+    enabled: true
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 60
+
+  # torch.compile writes to /root/.cache/vllm, which was never mounted, so the
+  # 45s compile in the 04-30 startup log repeated on every restart for nothing.
+  # Reuses the model-cache PVC under a subPath: no second disk, no change to
+  # spider's PVC quota (6 of 10 used).
+  compileCache:
+    enabled: true
+    mountPath: "/root/.cache/vllm"
+    subPath: "vllm-compile"
 
   # vLLM command-line arguments
   command: []
@@ -200,9 +246,13 @@ m3:
   service:
     # Internal service for M1/M2 communication
     internalPort: 8080
-    # TCP port exposed to the outside world
+    # Port exposed to the outside world
     externalPort: 9000
     externalEnabled: true
+    # Protocol of externalPort (Service + containerPort). M3 relay speaks QUIC
+    # since the 0.86 quic-rendezvous builds. Flipping it on a live release leaves the GKE LB firewall on
+    # the old protocol -- see m3-service.yaml.
+    externalProtocol: UDP
 
   # Environment variables for M3
   env:

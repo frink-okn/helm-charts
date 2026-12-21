@@ -88,6 +88,17 @@ spec:
       ports:
         - port: {{ .Values.m2.service.port }}
           protocol: TCP
+    {{- if .Values.m2.keda.enabled }}
+    # Allow the KEDA HTTP interceptor (proxies M3/M4 requests when KEDA is on);
+    # its namespace is the 2nd label of interceptorHost.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ index (splitList "." .Values.m2.keda.interceptorHost) 1 }}
+      ports:
+        - port: {{ .Values.m2.service.port }}
+          protocol: TCP
+    {{- end }}
   egress:
     # Allow traffic to M3 internal port
     - to:
@@ -150,10 +161,10 @@ spec:
         - port: {{ .Values.m3.service.internalPort }}
           protocol: TCP
     {{- if .Values.m3.service.externalEnabled }}
-    # Allow external TCP ingress
+    # Allow external ingress
     - ports:
         - port: {{ .Values.m3.service.externalPort }}
-          protocol: TCP
+          protocol: {{ .Values.m3.service.externalProtocol }}
     {{- end }}
   egress:
     # Allow traffic to M1

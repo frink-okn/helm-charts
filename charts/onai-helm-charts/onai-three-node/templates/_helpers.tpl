@@ -134,10 +134,18 @@ M1 internal service FQDN
 {{- end }}
 
 {{/*
-M2 internal service FQDN
+Where callers (M3, M4) reach M2. With KEDA on, m2 idles at 0 replicas, so
+callers go to the -wake ExternalName Service -> HTTP add-on interceptor, which
+holds the request while m2 starts and counts it as traffic. A caller that hit
+the m2 Service directly would get no endpoints and never wake it.
 */}}
 {{- define "onai-three-node.m2.internalHost" -}}
-{{- printf "%s.%s.svc.cluster.local" (include "onai-three-node.m2.fullname" .) .Release.Namespace }}
+{{- $m2 := include "onai-three-node.m2.fullname" . -}}
+{{- if .Values.m2.keda.enabled -}}
+{{- printf "%s-wake.%s.svc.cluster.local" $m2 .Release.Namespace }}
+{{- else -}}
+{{- printf "%s.%s.svc.cluster.local" $m2 .Release.Namespace }}
+{{- end }}
 {{- end }}
 
 {{/*

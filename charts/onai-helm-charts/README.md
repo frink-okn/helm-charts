@@ -23,7 +23,7 @@ Helm charts for the ONAI multi-node stack.
 |---|---|---|---|
 | **M1** | Web frontend (Debian) — HTTP `80`/`443` ingress via Gateway API | `us-west4-docker.pkg.dev/aardant-489720/aardant-repo/okn.us-website` | `0.0.11` |
 | **M2** | vLLM GPU inference (default model: `Qwen/Qwen3-14B-AWQ`) | `vllm/vllm-openai` | `latest-cu129` |
-| **M3** | Gateway / storage relay (fast SSD, externally exposed TCP) | `us-west4-docker.pkg.dev/aardant-489720/aardant-repo/aardant-unc-relay` | `0.77.1` |
+| **M3** | Gateway / storage relay (fast SSD, externally exposed QUIC/UDP) | `us-west4-docker.pkg.dev/aardant-489720/aardant-repo/aardant-unc-relay` | `0.77.1` |
 | **M4** | vLLM gateway — sits between M2 and outside world | `us-west4-docker.pkg.dev/aardant-489720/aardant-repo/aardant-vllm-gateway` | `0.0.1` |
 
 ### What gets deployed (per pod)
@@ -65,7 +65,8 @@ helm template spider ./charts/onai-helm-charts/onai-three-node -f my-values.yaml
 | `m2.gpu.accelerator` | `nvidia-l4` | GKE GPU node-pool selector |
 | `m2.env.VLLM_MODEL` | `Qwen/Qwen3-14B-AWQ` | Model served by vLLM |
 | `m3.ssd.size` | `250Gi` | Fast SSD PVC for M3 |
-| `m3.service.externalEnabled` | `true` | Expose M3 external TCP port |
+| `m3.service.externalEnabled` | `true` | Expose M3 external port |
+| `m3.service.externalProtocol` | `UDP` | Protocol of M3's external port (QUIC). Changing it on a live release needs the GKE LB firewall fixed by hand (see `m3-service.yaml`) |
 | `m4.service.externalEnabled` | `true` | Expose M4 external TCP port |
 | `gateway.enabled` | `true` | GKE Gateway HTTPRoute for M1 |
 | `gateway.host` | `okn.us` | Hostname routed to M1 |

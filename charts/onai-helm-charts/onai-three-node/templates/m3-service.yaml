@@ -17,7 +17,11 @@ spec:
     {{- include "onai-three-node.m3.selectorLabels" . | nindent 4 }}
 ---
 {{- if .Values.m3.service.externalEnabled }}
-# External LoadBalancer service for M3 TCP egress to the world
+# External LoadBalancer service for M3 (UDP = QUIC ingress).
+# Changing externalProtocol on a live release: GKE's target-pool LB controller
+# recreates the forwarding rule but leaves firewall k8s-fw-<svc uid> on the old
+# protocol (it only diffs ports). Fix it by hand after the upgrade:
+#   gcloud compute firewall-rules update k8s-fw-<uid> --allow <proto>:<port>
 apiVersion: v1
 kind: Service
 metadata:
@@ -31,7 +35,7 @@ spec:
   ports:
     - port: {{ .Values.m3.service.externalPort }}
       targetPort: external
-      protocol: TCP
+      protocol: {{ .Values.m3.service.externalProtocol }}
       name: external
   selector:
     {{- include "onai-three-node.m3.selectorLabels" . | nindent 4 }}

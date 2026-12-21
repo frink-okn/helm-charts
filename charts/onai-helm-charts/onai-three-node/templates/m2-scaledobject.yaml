@@ -1,0 +1,55 @@
+{{- if and .Values.m2.enabled .Values.m2.keda.enabled }}
+{{- $m2 := include "onai-three-node.m2.fullname" . }}
+{{- $wake := printf "%s-wake.%s.svc.cluster.local" $m2 .Release.Namespace }}
+{{- /*
+  m2 holds the cluster's only L4, and because the pod selects hardware GKE bills
+  the whole g2-standard-8 underneath it -- $23.18/day, not the $6.94 its 4 vCPU /
+  16 GiB of requests would suggest. Measured traffic is near zero, so it runs
+  only on demand, through the same HTTP add-on interceptor as the QLever fleet.
+
+  Path: M3/M4 -> $wake:<interceptorPort> (ExternalName) -> interceptor, which
+  routes on the Host header, holds the request until m2 is Ready (readiness
+  probe), then proxies to the m2 Service. Cold start is ~9 min (5m58s pulling a
+  ~10 GB image onto a fresh GPU node, ~3 min weight load + torch.compile +
+  engine init), hence conditionWait well past that.
+
+  Named -http so the add-on's generated ScaledObject never shares a name with
+  the cron ScaledObject this replaced.
+*/}}
+apiVersion: http.keda.sh/v1alpha1
+kind: HTTPScaledObject
+metadata:
+  name: {{ $m2 }}-http
+  labels:
+    {{- include "onai-three-node.m2.labels" . | nindent 4 }}
+spec:
+  hosts:
+    # Callers send Host with the port; listed both ways so either form routes.
+    - {{ $wake }}
+    - {{ $wake }}:{{ .Values.m2.keda.interceptorPort }}
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $m2 }}
+    service: {{ $m2 }}
+    port: {{ .Values.m2.service.port }}
+  replicas:
+    min: 0
+    max: 1
+  scaledownPeriod: {{ .Values.m2.keda.scaledownPeriod }}
+  timeouts:
+    conditionWait: {{ .Values.m2.keda.conditionWait | quote }}
+    responseHeader: {{ .Values.m2.keda.responseHeader | quote }}
+---
+# Gives callers a stable in-namespace name for the interceptor; the name they
+# dial becomes the Host header the HTTPScaledObject above routes on.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $m2 }}-wake
+  labels:
+    {{- include "onai-three-node.m2.labels" . | nindent 4 }}
+spec:
+  type: ExternalName
+  externalName: {{ .Values.m2.keda.interceptorHost }}
+{{- end }}
